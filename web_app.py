@@ -1,7 +1,11 @@
+import io
+import json
 import os
 
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
 import requests
-from flask import Flask, render_template_string, request
+from flask import Flask, make_response, render_template_string, request
 
 try:
     from dotenv import load_dotenv
@@ -165,6 +169,19 @@ HTML = """
       font-size: 12px;
       color: #475569;
     }
+    .btn-excel {
+      display: inline-block;
+      margin-top: 12px;
+      border: 0;
+      background: linear-gradient(90deg, #16a34a, #15803d);
+      color: #fff;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      text-decoration: none;
+    }
     @media (max-width: 760px) {
       form { grid-template-columns: 1fr; }
     }
@@ -271,6 +288,12 @@ HTML = """
         </details>
         {% endfor %}
 
+        <form method="post" action="/download" style="margin-top:10px;">
+          <input type="hidden" name="items_json" value="{{ result['items'] | tojson }}" />
+          <input type="hidden" name="keyword" value="{{ keyword }}" />
+          <input type="hidden" name="search_type" value="{{ search_type }}" />
+          <button type="submit" class="btn-excel">&#128190; 엑셀 다운로드</button>
+        </form>
         <div class="foot">검색 결과 키 값은 KIPRIS Plus API 스펙과 응답에 따라 달라질 수 있습니다.</div>
       </div>
       {% endif %}
@@ -346,6 +369,107 @@ def index():
         result=result,
         error=error,
     )
+
+
+# 엑셀 컬럼 한글 매핑 (우선순위 순서 유지)
+EXCEL_COLUMNS = [
+    ("inventionTitle",    "발명의 명칭"),
+    ("applicationNumber", "출원번호"),
+    ("applicationDate",   "출원일"),
+    ("applicantName",     "출원인"),
+    ("inventorName",      "발명자"),
+    ("registerNumber",    "등록번호"),
+    ("registerDate",      "등록일"),
+    ("registerStatus",    "등록상태"),
+    ("openNumber",        "공개번호"),
+    ("openDate",          "공개일"),
+    ("publicationNumber", "공고번호"),
+    ("publicationDate",   "공고일"),
+    ("ipcNumber",         "IPC 분류"),
+    ("astrtCont",         "요약"),
+    ("bigDrawing",        "도면 URL"),
+]
+
+
+def _make_excel(items, keyword="", search_type="1"):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "검색결과"
+
+    # 헤더 스타일
+    hdr_fill = PatternFill("solid", fgColor="0F766E")
+    hdr_font = Font(bold=True, color="FFFFFF", size=11)
+    hdr_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # 지정 컬럼 목록 + 응답에 있는 나머지 컬럼 동적 추가
+    mapped_keys = {k for k, _ in EXCEL_COLUMNS}
+    extra_keys = []
+    for row in items:
+        for k in row.keys():
+            if k not in mapped_keys and k not in extra_keys:
+                extra_keys.append(k)
+
+    columns = EXCEL_COLUMNS + [(k, k) for k in extra_keys]
+
+    # 헤더 행
+    for col_idx, (_, label) in enumerate(columns, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=label)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = hdr_align
+
+    # 데이터 행
+    wrap = Alignment(wrap_text=True, vertical="top")
+    for row_idx, item in enumerate(items, start=2):
+        for col_idx, (key, _) in enumerate(columns, start=1):
+            val = item.get(key, "")
+            cell = ws.cell(row=row_idx, column=col_idx, value="" if val is None else str(val))
+            cell.alignment = wrap
+        # 짝수 행 연한 배경
+        if row_idx % 2 == 0:
+            light = PatternFill("solid", fgColor="F0FDF4")
+            for col_idx in range(1, len(columns) + 1):
+                ws.cell(row=row_idx, column=col_idx).fill = light
+
+    # 열 너비 자동 조정
+    col_widths = {"요약": 50, "발명의 명칭": 40, "도면 URL": 30}
+    for col_idx, (_, label) in enumerate(columns, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = col_widths.get(label, 18)
+
+    ws.row_dimensions[1].height = 22
+    ws.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@app.route("/download", methods=["POST"])
+def download():
+    items_json = request.form.get("items_json", "[]")
+    keyword = request.form.get("keyword", "result")
+    search_type = request.form.get("search_type", "1")
+
+    try:
+        items = json.loads(items_json)
+    except (json.JSONDecodeError, ValueError):
+        items = []
+
+    if not items:
+        return "다운로드할 데이터가 없습니다.", 400
+
+    buf = _make_excel(items, keyword=keyword, search_type=search_type)
+
+    from datetime import datetime
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    type_label = "특허" if search_type == "1" else "실용신안"
+    filename = f"KIPRIS_{type_label}_{keyword or 'search'}_{ts}.xlsx"
+
+    response = make_response(buf.read())
+    response.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{filename}"
+    return response
 
 
 if __name__ == "__main__":
